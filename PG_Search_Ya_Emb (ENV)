@@ -1,0 +1,213 @@
+import os
+import time
+from typing import List
+import requests
+from langchain_community.vectorstores import PGVector
+from lfx.custom import Component
+from lfx.field_typing import Embeddings
+from lfx.helpers.data import docs_to_data
+from lfx.io import FloatInput, IntInput, Output, SecretStrInput, StrInput
+from lfx.schema.data import Data
+from lfx.utils.connection_string_parser import transform_connection_string
+
+
+class YandexCloudEmbeddingsEngine(Embeddings):
+    def __init__(
+        self,
+        api_key: str,
+        folder_id: str,
+        model_family: str = "text",
+        base_url: str = "https://llm.api.cloud.yandex.net/foundationModels/v1/textEmbedding",
+        dimensions: int = 256,
+        delay: float = 0.2,
+    ):
+        self.api_key = api_key.strip()
+        self.folder_id = folder_id.strip().split("/")[-1]
+        self.model_family = (
+            model_family.strip()
+            .replace("emb://", "")
+            .replace(f"{self.folder_id}/", "")
+            .replace("-search-doc", "")
+            .replace("-search-query", "")
+            .replace("-doc", "")
+            .replace("-query", "")
+            .replace("-embeddings", "")
+            .replace("/latest", "")
+            .strip("/")
+        )
+        self.base_url = base_url[:-1] if base_url.endswith("/") else base_url
+        self.dimensions = dimensions
+        self.delay = delay
+        self.endpoint = self.base_url
+
+    def _get_headers(self) -> dict:
+        auth_header = (
+            f"Bearer {self.api_key}"
+            if self.api_key.startswith("t1.")
+            else f"Api-Key {self.api_key}"
+        )
+        return {
+            "Authorization": auth_header,
+            "x-folder-id": self.folder_id,
+            "Content-Type": "application/json",
+        }
+
+    def _execute_request(self, text: str, model_uri: str) -> List[float]:
+        payload = {
+            "modelUri": model_uri,
+            "text": text,
+        }
+        if self.dimensions:
+            payload["dimensions"] = self.dimensions
+
+        response = requests.post(
+            self.endpoint,
+            headers=self._get_headers(),
+            json=payload,
+            timeout=60,
+        )
+
+        if response.status_code == 429:
+            time.sleep(1)
+            return self._execute_request(text, model_uri)
+
+        if response.status_code != 200:
+            raise Exception(f"Yandex API error {response.status_code}: {response.text}")
+
+        data = response.json()
+        if "embedding" in data:
+            return data["embedding"]
+        raise Exception(f"Unexpected response format: {data}")
+
+    def embed_query(self, text: str) -> List[float]:
+        if self.model_family == "text":
+            model_uri = f"emb://{self.folder_id}/text-search-query/latest"
+        else:
+            suffix = "-query" if "-v" in self.model_family else "-search-query"
+            model_uri = f"emb://{self.folder_id}/{self.model_family}{suffix}/latest"
+        return self._execute_request(text, model_uri)
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        if self.model_family == "text":
+            model_uri = f"emb://{self.folder_id}/text-search-doc/latest"
+        else:
+            suffix = "-doc" if "-v" in self.model_family else "-search-doc"
+            model_uri = f"emb://{self.folder_id}/{self.model_family}{suffix}/latest"
+
+        results = []
+        total = len(texts)
+        for idx, text in enumerate(texts):
+            results.append(self._execute_request(text, model_uri))
+            if idx < total - 1:
+                time.sleep(self.delay)
+        return results
+
+
+class PGVectorStoreComponent(Component):
+    display_name = "PGVector_Search"
+    description = "PGVector Vector Store with built-in Yandex Cloud Embeddings"
+    name = "pgvector"
+    icon = "cpu"
+
+    inputs = [
+        SecretStrInput(
+            name="pg_server_url",
+            display_name="PostgreSQL Server Connection String",
+            required=True,
+        ),
+        StrInput(
+            name="collection_name",
+            display_name="Collection",
+            required=True,
+        ),
+        StrInput(
+            name="search_query",
+            display_name="Search Query",
+            info="Поисковый запрос по базе знаний",
+            tool_mode=True,
+        ),
+        StrInput(
+            name="model",
+            display_name="Yandex Model Family",
+            value="text",
+            advanced=True,
+        ),
+        StrInput(
+            name="base_url",
+            display_name="Yandex API Base URL",
+            value="https://llm.api.cloud.yandex.net/foundationModels/v1/textEmbedding",
+            advanced=True,
+        ),
+        IntInput(
+            name="dimensions",
+            display_name="Dimensions",
+            value=256,
+            advanced=True,
+        ),
+        FloatInput(
+            name="delay",
+            display_name="Delay between requests (seconds)",
+            value=0.2,
+            advanced=True,
+        ),
+        IntInput(
+            name="number_of_results",
+            display_name="Number of Results",
+            value=4,
+            advanced=True,
+        ),
+    ]
+
+    outputs = [
+        Output(
+            display_name="Search Results",
+            name="search_results",
+            method="search_documents",
+        ),
+    ]
+
+    def _build_vector_store(self) -> PGVector:
+        env_api_key = os.environ.get("YANDEX_API_KEY", "")
+        env_folder_id = os.environ.get("YANDEX_FOLDER_ID", "")
+        if not env_api_key or not env_folder_id:
+            raise ValueError("Не найдены переменные окружения YANDEX_API_KEY и YANDEX_FOLDER_ID.")
+
+        raw_conn = self.pg_server_url or os.getenv("PGVECTOR_CONNECTION_STRING")
+        if not raw_conn:
+            raise ValueError("pg_server_url пустой.")
+
+        embeddings = YandexCloudEmbeddingsEngine(
+            api_key=env_api_key,
+            folder_id=env_folder_id,
+            model_family=self.model or "text",
+            base_url=self.base_url or "https://llm.api.cloud.yandex.net/foundationModels/v1/textEmbedding",
+            dimensions=self.dimensions or 256,
+            delay=self.delay or 0.2,
+        )
+
+        conn_str = transform_connection_string(raw_conn)
+        return PGVector.from_existing_index(
+            embedding=embeddings,
+            collection_name=self.collection_name,
+            connection_string=conn_str,
+        )
+
+    def search_documents(self, search_query: str = None) -> str:
+        query = search_query or getattr(self, "search_query", None)
+        if not query or not isinstance(query, str) or not query.strip():
+            return "Информация не найдена."
+
+        vector_store = self._build_vector_store()
+        docs = vector_store.similarity_search(
+            query=query,
+            k=self.number_of_results or 3,
+        )
+        chunks = [
+            d.page_content.strip()
+            for d in docs
+            if "customer_templates" not in str(d.metadata.get("file_path", ""))
+            and "МОШЕННИКИ" not in d.page_content
+        ]
+        result = "\n\n---\n\n".join(chunks)
+        self.status = result
+        return result
